@@ -59,7 +59,17 @@ std::ostream& operator<<(std::ostream& stream, const Diagnostic& value) {
     stream.setstate(std::ios::badbit);
     return stream;
 }
+struct GroupDigits : std::numpunct<char> {
+    char do_thousands_sep() const override { return '_'; }
+    std::string do_grouping() const override { return "\3"; }
+};
 void diagnostic_contracts() {
+    {
+        const auto saved = std::locale::global(std::locale(std::locale::classic(), new GroupDigits));
+        const auto formatted = chtest::to_string_any(-12345);
+        std::locale::global(saved);
+        expect(formatted == "-12_345", "numeric assertion diagnostics use the active locale");
+    }
     for (int mode = 0; mode < 3; ++mode) {
         reset();
         int continued = 0;

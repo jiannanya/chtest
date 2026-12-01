@@ -46,11 +46,15 @@ void deadline_rearming() {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     expect(!timer.finish() && !next_flag, "canceled deadline stays canceled after its original expiry");
     old_flag = false;
+    // Replace a distant sleeping deadline with a much earlier one. The watchdog
+    // must signal it while the worker is still in the case body.
+    next_flag = false;
+    timer.start(60000, next_flag);
     timer.start(5, old_flag);
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!old_flag && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
     expect(old_flag && timer.finish() && timer.finish(), "reused watchdog signals abort and finish is idempotent");
-    next_flag = false;
+    expect(!next_flag, "the superseded flag stays clear");
     timer.start(0, next_flag);
     expect(!timer.finish() && !next_flag, "disabled deadline clears the previous expiration");
 }

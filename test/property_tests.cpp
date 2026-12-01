@@ -61,7 +61,48 @@ void floating_properties(std::mt19937& rng) {
     expect(chtest::approx_near_abs(-0.0, 0.0, 0), "signed zeros");
     expect(!chtest::approx_compare_rel_abs(nan, nan, 1, 1), "NaNs never approximately equal");
 }
+struct InputRange {
+    struct Iterator {
+        const int* p;
+        const int& operator*() & { return *p; }
+        void operator++() { ++p; }
+        bool operator!=(const Iterator& other) const { return p != other.p; }
+    };
+    int values[2];
+    Iterator begin() const { return {values}; }
+    Iterator end() const { return {values + 2}; }
+};
 void sequence_properties(std::mt19937& rng) {
+    std::array<unsigned char, 4097> bytes{};
+    std::vector<unsigned char> other(bytes.size());
+    std::string note;
+    expect(chtest::seq_equal_note(InputRange{{1, 2}}, InputRange{{1, 2}}, note),
+           "generic sequences need only dereferenceable iterator variables, increment and inequality");
+    expect(chtest::seq_equal_note(bytes, other, note), "equal contiguous sequences of different container types");
+    for (const auto offset : {0u, 255u, 256u, 1023u, 1024u, 4095u, 4096u}) {
+        other[offset] = 1;
+        expect(!chtest::seq_equal_note(bytes, other, note) &&
+               note.find("mismatch at index " + std::to_string(offset) + " ") == 0, "first different byte across blocks");
+        other[offset] = 0;
+    }
+    other.pop_back();
+    expect(!chtest::seq_equal_note(bytes, other, note) && note == "size mismatch at index 4096",
+           "unequal sizes after an equal prefix");
+    const std::vector<bool> bits{false, true}, different{false, false};
+    expect(!chtest::seq_equal_note(bits, different, note), "packed boolean sequences keep element comparisons");
+    std::vector<signed char> signed_values(193, -1);
+    std::vector<unsigned short> unsigned_values(193, 65535);
+    for (const auto index : {0u, 31u, 32u, 63u, 64u, 191u, 192u}) {
+        signed_values[index] = 127;
+        unsigned_values[index] = 0;
+        expect(chtest::contains_in(signed_values, 127u) && chtest::contains_in(unsigned_values, 0),
+               "mixed signedness lookup finds block and tail elements");
+        signed_values[index] = -1;
+        unsigned_values[index] = 65535;
+    }
+    expect(!chtest::contains_in(signed_values, 255u) && !chtest::contains_in(unsigned_values, -1) &&
+           !chtest::contains_in(unsigned_values, 65536) && !chtest::contains_in(unsigned_values, 0),
+           "mixed signedness lookup rejects missing and unrepresentable needles");
     for (int i = 1; i <= 1000; ++i) {
         const std::array<std::int64_t, 1> negative{{-i}};
         const std::array<std::uint64_t, 1> wrapped{{std::numeric_limits<std::uint64_t>::max() - static_cast<unsigned>(i - 1)}};

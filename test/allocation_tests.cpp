@@ -70,7 +70,9 @@ void* operator new[](std::size_t bytes, std::align_val_t alignment, const std::n
 }
 void operator delete(void* pointer, std::align_val_t, const std::nothrow_t&) noexcept { allocation_probe::release(pointer); }
 void operator delete[](void* pointer, std::align_val_t, const std::nothrow_t&) noexcept { allocation_probe::release(pointer); }
-#if defined(__cpp_sized_deallocation)
+// Apple libc++ can call sized delete during string growth even when the
+// compiler does not generate sized deletes in this translation unit.
+#if defined(__cpp_sized_deallocation) || defined(__APPLE__)
 void operator delete(void* pointer, std::size_t) noexcept { allocation_probe::release(pointer); }
 void operator delete[](void* pointer, std::size_t) noexcept { allocation_probe::release(pointer); }
 void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept { allocation_probe::release(pointer); }

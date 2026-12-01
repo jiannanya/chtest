@@ -104,10 +104,14 @@ inline void append_output(PerCaseBuffer* buffer, std::string_view text) {
     std::unique_lock<std::mutex> lock(buffer->mtx);
     for (;;) {
         if (buffer->closed || text.size() >= buffer->limit || text.size() >= direct_message_threshold) {
-            std::string ready;
-            ready.swap(buffer->buf);
-            lock.unlock();
-            if (!ready.empty()) emit_output(ready);
+            if (buffer->buf.empty()) {
+                lock.unlock();
+            } else {
+                std::string ready;
+                ready.swap(buffer->buf);
+                lock.unlock();
+                emit_output(ready);
+            }
             emit_output(text);
             return;
         }
@@ -213,7 +217,8 @@ class ts_ostream_proxy {
         return stream_instance && stream_instance->good() && stream_instance->width() == 0;
     }
 public:
-    ts_ostream_proxy() = default;
+    // Only the initialized prefix of small_text is ever read.
+    ts_ostream_proxy() noexcept(std::is_nothrow_default_constructible_v<std::string>) {}
     // The in-place stream and the message buffer must not be duplicated or moved.
     ts_ostream_proxy(const ts_ostream_proxy&) = delete;
     ts_ostream_proxy& operator=(const ts_ostream_proxy&) = delete;
@@ -235,6 +240,8 @@ public:
     ts_ostream_proxy& operator<<(char value) {
         if (plain_insertion()) { text.push_back(value); return *this; }
         if (stream_instance) *stream_instance << value;
+        else if (text.empty() && small_size < sizeof(small_text)) small_text[small_size++] = value;
+        else if (!text.empty()) text.push_back(value);
         else append_text(std::string_view(&value, 1));
         return *this;
     }
@@ -244,7 +251,13 @@ public:
     template <typename T, std::enable_if_t<is_direct_integer<T>::value, int> = 0>
     ts_ostream_proxy& operator<<(T value) {
         if (!stream_instance && direct_integer_spelling()) {
-            char digits[24];
+            constexpr std::size_t max_digits = std::numeric_limits<T>::digits10 + 2;
+            if (text.empty() && sizeof(small_text) - small_size >= max_digits) {
+                auto* first = small_text + small_size;
+                small_size += static_cast<std::size_t>(std::to_chars(first, first + max_digits, value).ptr - first);
+                return *this;
+            }
+            char digits[max_digits];
             const auto spelled = std::to_chars(digits, digits + sizeof(digits), value);
             if (spelled.ec == std::errc{}) {
                 append_text(std::string_view(digits, static_cast<std::size_t>(spelled.ptr - digits)));
@@ -525,9 +538,19 @@ struct RouteState {
     SubcaseIndex* discovery_index = nullptr;
     std::size_t entered_depth = 0;
 };
-inline RouteState& route() { static thread_local RouteState state; return state; }
+// A null pointer represents the default Normal route on threads that have
+// never entered the runner. Reading it does not initialize the path vector.
+inline thread_local RouteState* current_route = nullptr;
+inline RouteState& route() {
+    if (!current_route) {
+        static thread_local RouteState state;
+        current_route = &state;
+    }
+    return *current_route;
+}
 inline bool assertions_enabled() {
-    const auto& rt = route();
+    if (!current_route) return false;
+    const auto& rt = *current_route;
     return rt.mode == SubcaseMode::Discovery ||
         (rt.mode == SubcaseMode::Active && rt.in_subcase &&
          (!rt.active_path || rt.path.size() == rt.active_path->size()));
@@ -553,6 +576,37 @@ inline bool subcase_id_matches(const SubcaseId& id, const char* name, const char
     // Pointer equality holds for the same `__FILE__` literal; content is the fallback.
     return id.file == file || std::string_view(id.file) == file;
 }
+inline bool discover_subcase(RouteState& rt, const char* name, const char* file, int line) {
+    auto& subcases = rt.current_case->subcases;
+    const auto same_path = [&](const Subcase& sc) {
+        return sc.path.size() == rt.path.size() + 1 && subcase_id_matches(sc.leaf(), name, file, line) &&
+               std::equal(rt.path.begin(), rt.path.end(), sc.path.begin());
+    };
+    // Small cases keep the allocation-free linear path. Large discoveries
+    // use an index of vector positions, with full equality on hash collisions.
+    auto* index = rt.discovery_index;
+    const bool indexed = index && subcases.size() >= 32;
+    std::size_t hash = 0;
+    if (indexed) {
+        if (index->empty()) {
+            index->reserve(subcases.size());
+            for (std::size_t i = 0; i < subcases.size(); ++i)
+                index->insert(subcase_path_hash(subcases[i].path), i);
+        }
+        hash = subcase_hash_append(subcase_path_hash(rt.path), name, file, line);
+        bool duplicate = false;
+        index->for_candidates(hash, [&](std::size_t position) {
+            if (same_path(subcases[position])) { duplicate = true; return true; }
+            return false;
+        });
+        if (duplicate) return false;
+    } else if (std::any_of(subcases.begin(), subcases.end(), same_path)) return false;
+    auto path = rt.path;
+    path.push_back({name, file, line});
+    subcases.push_back({std::move(path)});
+    if (indexed) index->insert(hash, subcases.size() - 1);
+    return true;
+}
 // Takes the routing state by reference so one caller-side lookup serves the whole
 // decision; every sibling subcase statement re-evaluates this in replays.
 inline bool subcase_enter(RouteState& rt, const char* name, const char* file = "", int line = 0) {
@@ -564,34 +618,7 @@ inline bool subcase_enter(RouteState& rt, const char* name, const char* file = "
     }
     if (rt.current_case && (rt.mode == SubcaseMode::Discovery ||
                            (rt.mode == SubcaseMode::Active && rt.in_subcase))) {
-        auto& subcases = rt.current_case->subcases;
-        const auto same_path = [&](const Subcase& sc) {
-            return sc.path.size() == rt.path.size() + 1 && subcase_id_matches(sc.leaf(), name, file, line) &&
-                   std::equal(rt.path.begin(), rt.path.end(), sc.path.begin());
-        };
-        // Small cases keep the allocation-free linear path. Large discoveries
-        // use an index of vector positions, with full equality on hash collisions.
-        auto* index = rt.discovery_index;
-        const bool indexed = index && subcases.size() >= 32;
-        std::size_t hash = 0;
-        if (indexed) {
-            if (index->empty()) {
-                index->reserve(subcases.size());
-                for (std::size_t i = 0; i < subcases.size(); ++i)
-                    index->insert(subcase_path_hash(subcases[i].path), i);
-            }
-            hash = subcase_hash_append(subcase_path_hash(rt.path), name, file, line);
-            bool duplicate = false;
-            index->for_candidates(hash, [&](std::size_t position) {
-                if (same_path(subcases[position])) { duplicate = true; return true; }
-                return false;
-            });
-            if (duplicate) return false;
-        } else if (std::any_of(subcases.begin(), subcases.end(), same_path)) return false;
-        auto path = rt.path;
-        path.push_back({name, file, line});
-        subcases.push_back({std::move(path)});
-        if (indexed) index->insert(hash, subcases.size() - 1);
+        if (!discover_subcase(rt, name, file, line)) return false;
     }
     return rt.mode == SubcaseMode::Active && !rt.active_path && rt.active_name &&
            std::string_view(rt.active_name) == name;
@@ -614,11 +641,16 @@ struct ScopedSubcaseFlag {
         previous = rt.in_subcase;
         active = subcase_enter(rt, name, file, line);
         if (active) {
-            rt.path.push_back({name, file, line});
-            rt.in_subcase = true;
-            pushed = touched = true;
+            enter_path(rt, name, file, line);
         }
     }
+private:
+    void enter_path(RouteState& rt, const char* name, const char* file, int line) {
+        rt.path.push_back({name, file, line});
+        rt.in_subcase = true;
+        pushed = touched = true;
+    }
+public:
     ~ScopedSubcaseFlag() {
         if (!touched) return;
         auto& rt = route();
@@ -702,6 +734,16 @@ template <typename T>
 std::string to_string_any(const T& v) {
     if constexpr (is_streamable<T>::value) {
         try {
+            if constexpr (is_direct_integer<T>::value) {
+                // A custom num_put facet can change even ungrouped decimal output.
+                if (std::locale() == std::locale::classic()) {
+                    char digits[std::numeric_limits<T>::digits10 + 3];
+                    const auto end = std::to_chars(digits, digits + sizeof(digits), v).ptr;
+                    return std::string(digits, end);
+                }
+            } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>) {
+                return std::string(v);
+            }
             std::ostringstream oss;
             oss << v;
             return oss ? std::move(oss).str() : "<formatting failed>";
@@ -1188,10 +1230,39 @@ inline bool approx_compare_rel_abs(const A& a, const B& b, long double relative,
 #define CHECK_APPROX(L,R,REL,ABS) CH_TEST_APPROX_MODE(Check, L, R, REL, ABS)
 #define REQUIRE_APPROX(L,R,REL,ABS) CH_TEST_APPROX_MODE(Require, L, R, REL, ABS)
 #define THREAD_REQUIRE_APPROX(L,R,REL,ABS) CH_TEST_APPROX_MODE(ThreadRequire, L, R, REL, ABS)
+template <typename T> inline constexpr bool contiguous_sequence = false;
+template <typename T, std::size_t N> inline constexpr bool contiguous_sequence<T[N]> = true;
+template <typename T, std::size_t N> inline constexpr bool contiguous_sequence<std::array<T, N>> = true;
+template <typename T, typename Alloc> inline constexpr bool contiguous_sequence<std::vector<T, Alloc>> = !std::is_same_v<T, bool>;
+template <typename Char, typename Traits, typename Alloc>
+inline constexpr bool contiguous_sequence<std::basic_string<Char, Traits, Alloc>> = true;
+template <typename Char, typename Traits>
+inline constexpr bool contiguous_sequence<std::basic_string_view<Char, Traits>> = true;
+template <typename Element, typename E>
+inline bool contains_mixed_integers(const Element* data, std::size_t size, E value) {
+    if (!size) return false;
+    if (compare_values(*data, value, std::equal_to<>{})) return true;
+    if (size == 1 || compare_values(value, std::numeric_limits<Element>::min(), std::less<>{}) ||
+                     compare_values(value, std::numeric_limits<Element>::max(), std::greater<>{})) return false;
+    const auto needle = static_cast<Element>(value);
+    // Independent comparisons let the compiler vectorize a block with one exit.
+    constexpr std::size_t block = std::max<std::size_t>(1, 64 / sizeof(Element));
+    std::size_t i = 0;
+    for (; size - i >= block; i += block) {
+        bool found = false;
+        for (std::size_t j = 0; j < block; ++j) found |= data[i + j] == needle;
+        if (found) return true;
+    }
+    return std::find(data + i, data + size, needle) != data + size;
+}
 template <typename C, typename E> inline bool contains_in(const C& c, const E& e) {
-    using Element = std::decay_t<decltype(*std::begin(c))>;
+    using Reference = decltype(*std::begin(c));
+    using Element = std::decay_t<Reference>;
     if constexpr (std::is_integral_v<Element> && std::is_integral_v<E> &&
                   std::is_signed_v<Element> != std::is_signed_v<E>) {
+        if constexpr (contiguous_sequence<C> && !std::is_volatile_v<std::remove_reference_t<Reference>> &&
+                      !std::is_volatile_v<E>)
+            return contains_mixed_integers(std::data(c), std::size(c), e);
         return std::find_if(std::begin(c), std::end(c), [&](const auto& value) {
             return compare_values(value, e, std::equal_to<>{});
         }) != std::end(c);
@@ -1200,22 +1271,65 @@ template <typename C, typename E> inline bool contains_in(const C& c, const E& e
 template <typename C> auto container_size_impl(const C& c, int) -> decltype(std::size(c)) { return std::size(c); }
 template <typename C> auto container_size_impl(const C& c, long) { return std::distance(std::begin(c), std::end(c)); }
 template <typename C> auto container_size(const C& c) { return container_size_impl(c, 0); }
+template <typename T>
+inline std::size_t equal_integer_prefix(const T* left, const T* right, std::size_t count) {
+    // Bound the rescan needed to identify the exact position of a mismatch.
+    constexpr std::size_t block = std::max<std::size_t>(1, 1024 / sizeof(T));
+    std::size_t i = 0;
+    while (count - i >= block && std::memcmp(left + i, right + i, block * sizeof(T)) == 0) i += block;
+    const auto tail = count - i;
+    if (tail < block && tail >= 16 && std::memcmp(left + i, right + i, tail * sizeof(T)) == 0) return count;
+    while (i < count && left[i] == right[i]) ++i;
+    return i;
+}
+template <typename L, typename R>
+inline bool describe_sequence_mismatch(std::size_t index, const L& left, const R& right, std::string& note) {
+    note = "mismatch at index " + std::to_string(index) + " " + binary_note(left, right);
+    return false;
+}
+template <typename T>
+inline bool compare_integer_sequences(const T* left, std::size_t left_size, const T* right, std::size_t right_size,
+                                      std::string& note) {
+    const auto common = std::min(left_size, right_size);
+    const auto index = equal_integer_prefix(left, right, common);
+    if (index < common) return describe_sequence_mismatch(index, left[index], right[index], note);
+    if (left_size == right_size) return true;
+    note = "size mismatch at index " + std::to_string(index);
+    return false;
+}
+template <typename T> constexpr bool byte_comparable_integer() {
+    if constexpr (std::is_integral_v<T> && !std::is_volatile_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+        return std::has_unique_object_representations_v<T>;
+    return false;
+}
 template <typename A, typename B> inline bool seq_equal_note(const A& a, const B& b, std::string& note) {
-    note.clear();
+    if (!note.empty()) note.clear();
     auto left = std::begin(a), left_end = std::end(a);
     auto right = std::begin(b), right_end = std::end(b);
-    std::size_t index = 0;
-    for (; left != left_end && right != right_end; ++left, ++right, ++index) {
-        if (!compare_values(*left, *right, std::equal_to<>{})) {
-            note = "mismatch at index " + std::to_string(index) + " " + binary_note(*left, *right);
+    using Value = std::remove_reference_t<decltype(*left)>;
+    if constexpr (contiguous_sequence<A> && contiguous_sequence<B> && byte_comparable_integer<Value>() &&
+                  std::is_same_v<Value, std::remove_reference_t<decltype(*right)>>) {
+        const auto size = std::size(a);
+        if (size <= 8 && size == std::size(b)) {
+            for (std::size_t i = 0; i < size; ++i) {
+                if (std::data(a)[i] != std::data(b)[i])
+                    return describe_sequence_mismatch(i, std::data(a)[i], std::data(b)[i], note);
+            }
+            return true;
+        }
+        return compare_integer_sequences(std::data(a), size, std::data(b), std::size(b), note);
+    } else {
+        std::size_t index = 0;
+        for (; left != left_end && right != right_end; ++left, ++right, ++index) {
+            if (!compare_values(*left, *right, std::equal_to<>{}))
+                return describe_sequence_mismatch(index, *left, *right, note);
+        }
+        if (left != left_end || right != right_end) {
+            note = "size mismatch at index " + std::to_string(index);
             return false;
         }
+        return true;
     }
-    if (left != left_end || right != right_end) {
-        note = "size mismatch at index " + std::to_string(index);
-        return false;
-    }
-    return true;
 }
 #define CH_TEST_CONTAINS_MODE(MODE, C, E) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_c, const auto& ch_test_e) { \
@@ -1456,7 +1570,8 @@ class AttemptDeadline {
     std::mutex mutex;
     std::condition_variable cv;
     bool stopped = false, armed = false, expired = false;
-    std::uint64_t generation = 0;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point wake_at = Clock::time_point::max();
     std::chrono::steady_clock::time_point deadline;
     std::atomic<bool>* abort = nullptr;
     // Declared last: all state exists before the thread can observe it.
@@ -1469,47 +1584,51 @@ class AttemptDeadline {
     void watch() {
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopped) {
-            cv.wait(lock, [this] { return stopped || armed; });
-            if (stopped) break;
-            const auto observed = generation;
-            const auto until = deadline;
-            if (!cv.wait_until(lock, until, [this, observed] {
-                    return stopped || !armed || generation != observed;
-                })) expire();
+            if (!armed) {
+                wake_at = Clock::time_point::max();
+                cv.wait(lock);
+            } else if (Clock::now() >= deadline) {
+                expire();
+            } else {
+                // wait_until may read its argument after releasing the mutex.
+                const auto until = deadline;
+                wake_at = until;
+                cv.wait_until(lock, until);
+            }
         }
     }
 public:
     AttemptDeadline() = default;
     AttemptDeadline(int milliseconds, std::atomic<bool>& flag) { start(milliseconds, flag); }
     void start(int milliseconds, std::atomic<bool>& flag) {
-        finish();
         {
             std::lock_guard<std::mutex> lock(mutex);
+            const auto now = Clock::now();
+            if (armed && now >= deadline) expire();
+            if (milliseconds > 0 && !watchdog.joinable()) watchdog = std::thread([this] { watch(); });
             expired = false;
-            ++generation;
-            abort = &flag;
             armed = milliseconds > 0;
-            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+            abort = armed ? &flag : nullptr;
+            deadline = now + std::chrono::milliseconds(milliseconds);
+            // A canceled or postponed timer can sleep until its original wake.
+            // Only an earlier deadline needs to interrupt the watchdog.
+            if (armed && deadline < wake_at) {
+                wake_at = deadline;
+                cv.notify_one();
+            }
         }
-        if (milliseconds > 0 && !watchdog.joinable()) watchdog = std::thread([this] { watch(); });
-        cv.notify_one();
     }
     bool finish() {
-        bool result;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (armed && std::chrono::steady_clock::now() >= deadline) expire();
-            armed = false;
-            abort = nullptr;
-            result = expired;
-        }
-        cv.notify_one();
-        return result;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (armed && Clock::now() >= deadline) expire();
+        armed = false;
+        abort = nullptr;
+        return expired;
     }
     ~AttemptDeadline() {
-        finish();
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (armed && Clock::now() >= deadline) expire();
             stopped = true;
         }
         cv.notify_one();
@@ -1541,7 +1660,6 @@ inline std::unique_ptr<AttemptDeadline>& worker_deadline() {
     return timer;
 }
 inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
-    ContextRestore restore;
     // Aliasing shared_ptrs retain the same thread-safe lifetimes with one
     // allocation for the case's signals and output storage.
     auto storage = std::move(recycled_case_storage());
@@ -1555,20 +1673,21 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
     struct Recycle {
         std::shared_ptr<CaseStorage>& storage;
         ~Recycle() {
-            // Aliases of this case are gone by now; the thread-local keeps that
-            // still point at them are replaced by ContextRestore right after.
-            tls_case_abort = nullptr; tls_case_abort_keep.reset();
-            tls_case_fail_count = nullptr; tls_case_fail_count_keep.reset();
             if (storage.use_count() == 1) recycled_case_storage() = std::move(storage);
         }
     } recycle{storage};
+    // Restore the caller's aliases before testing whether storage is exclusive.
+    ContextRestore restore;
+    auto& routing = route();
     std::optional<case_output_collector> collector;
     if (!cfg.no_buffer) collector.emplace(std::shared_ptr<PerCaseBuffer>(storage, &storage->output), cfg.buffer_limit);
-    auto abort = std::shared_ptr<std::atomic<bool>>(storage, &storage->abort);
-    auto failures = std::shared_ptr<std::atomic<count_type>>(storage, &storage->failures);
-    tls_case_abort_keep = abort; tls_case_abort = abort.get();
-    tls_case_fail_count_keep = failures; tls_case_fail_count = failures.get();
-    route() = RouteState{};
+    auto* abort = &storage->abort;
+    auto* failures = &storage->failures;
+    tls_case_abort_keep = std::shared_ptr<std::atomic<bool>>(storage, abort);
+    tls_case_abort = abort;
+    tls_case_fail_count_keep = std::shared_ptr<std::atomic<count_type>>(storage, failures);
+    tls_case_fail_count = failures;
+    routing = RouteState{};
     if (test.skip_if) {
         bool skip = false;
         if (!invoke_guarded([&] { skip = test.skip_if(); }, "exception in skip predicate")) {
@@ -1589,7 +1708,7 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
     for (int attempt = 0; ; ++attempt) {
         abort->store(false, std::memory_order_relaxed);
         failures->store(0, std::memory_order_relaxed);
-        test.subcases.clear();
+        if (!test.subcases.empty()) test.subcases.clear();
         SubcaseIndex subcase_index;
         // Disarm on exceptional exits too, before the case's signals are released.
         struct FinishDeadline {
@@ -1602,10 +1721,10 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
             deadline.value = timer.get();
             deadline.value->start(cfg.timeout_ms, *abort);
         }
-        route() = RouteState{};
-        route().mode = SubcaseMode::Discovery;
-        route().current_case = &test;
-        route().discovery_index = &subcase_index;
+        routing = RouteState{};
+        routing.mode = SubcaseMode::Discovery;
+        routing.current_case = &test;
+        routing.discovery_index = &subcase_index;
         auto* env = global_env();
         const bool setup_ok = !env || invoke_guarded([&] { env->setUp(); }, "exception in environment setUp");
         if (setup_ok) {
@@ -1613,7 +1732,7 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
             // timing allocation fails. Each user execution has its own guard.
             invoke_guarded([&] {
                 const bool discovered = invoke_guarded(test.fn, "uncaught exception in case discovery");
-                if (discovered && !abort->load(std::memory_order_relaxed)) {
+                if (discovered && !test.subcases.empty() && !abort->load(std::memory_order_relaxed)) {
                     // One buffer serves every replay, so only its elements are
                     // copied: nested discovery can still reallocate the case's
                     // own vector while this path must stay stable.
@@ -1624,26 +1743,28 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
                         const auto& name = active_path.back().name;
                         if (!cfg.quiet) print_subcase_start(name);
                         agg().subcases.fetch_add(1, std::memory_order_relaxed);
-                        route().mode = SubcaseMode::Active;
-                        route().active_path = &active_path;
-                        route().active_name = name.c_str();
-                        route().path.clear();
-                        route().entered_depth = 0;
-                        route().in_subcase = false;
+                        routing.mode = SubcaseMode::Active;
+                        routing.active_path = &active_path;
+                        routing.active_name = name.c_str();
+                        routing.path.clear();
+                        routing.entered_depth = 0;
+                        routing.in_subcase = false;
                         const auto subcase_start = cfg.timings ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         invoke_guarded(test.fn, "uncaught exception in subcase");
-                        route().active_path = nullptr;
-                        route().active_name = nullptr;
+                        routing.active_path = nullptr;
+                        routing.active_name = nullptr;
                         if (cfg.timings) agg().subcase_times.push_back({test.name + " :: " + name, elapsed_ms(subcase_start)});
                     }
                 }
             }, "exception while executing case");
-            route() = RouteState{};
-            route().mode = SubcaseMode::Discovery; // hook assertions are recorded once per attempt
-            if (env) invoke_guarded([&] { env->tearDown(); }, "exception in environment tearDown");
+            if (env) {
+                routing = RouteState{};
+                routing.mode = SubcaseMode::Discovery; // hook assertions are recorded once per attempt
+                invoke_guarded([&] { env->tearDown(); }, "exception in environment tearDown");
+            }
         }
-        route() = RouteState{};
-        if (deadline.value && deadline.value->finish()) {
+        routing = RouteState{};
+        if (deadline.value && std::exchange(deadline.value, nullptr)->finish()) {
             record_check(false, __FILE__, __LINE__, "case timeout: " + test.name,
                          "exceeded " + std::to_string(cfg.timeout_ms) + "ms (cooperative deadline)", false, cfg.quiet);
             agg().timeouts.fetch_add(1, std::memory_order_relaxed);
@@ -1664,7 +1785,7 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
     }
     if (cfg.timings) agg().case_times.push_back({test.name, duration});
     // Discovered paths belong to this invocation, not the permanent registry.
-    std::vector<Subcase>().swap(test.subcases);
+    if (test.subcases.capacity()) std::vector<Subcase>().swap(test.subcases);
     agg().cases.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1677,6 +1798,7 @@ class FoldedNameFilter {
     std::array<unsigned char, alphabet_size> folded_;
     std::array<std::size_t, alphabet_size> skip_;
     std::string pattern_;
+    std::size_t mismatch_skip_ = 1;
 public:
     explicit FoldedNameFilter(std::string_view pattern) : pattern_(pattern) {
         if (pattern_.empty()) return;
@@ -1686,6 +1808,11 @@ public:
         skip_.fill(pattern_.size());
         for (std::size_t i = 0; i + 1 < pattern_.size(); ++i)
             skip_[static_cast<unsigned char>(pattern_[i])] = pattern_.size() - i - 1;
+        const auto tail = static_cast<unsigned char>(pattern_.back());
+        mismatch_skip_ = skip_[tail];
+        skip_[tail] = 0;
+        // Lowercase bytes map to themselves, so their entries stay valid in place.
+        for (std::size_t i = 0; i < alphabet_size; ++i) skip_[i] = skip_[folded_[i]];
     }
     bool matches(std::string_view name) const {
         if (pattern_.empty()) return true;
@@ -1693,12 +1820,15 @@ public:
         const auto last = pattern_.size() - 1;
         const auto end = name.size() - pattern_.size();
         for (std::size_t offset = 0; ;) {
-            const auto tail = folded_[static_cast<unsigned char>(name[offset + last])];
-            std::size_t remaining = pattern_.size();
-            while (remaining && folded_[static_cast<unsigned char>(name[offset + remaining - 1])] ==
-                                static_cast<unsigned char>(pattern_[remaining - 1])) --remaining;
-            if (!remaining) return true;
-            const auto step = skip_[tail];
+            const auto tail = static_cast<unsigned char>(name[offset + last]);
+            auto step = skip_[tail];
+            if (step == 0) {
+                std::size_t remaining = last;
+                while (remaining && folded_[static_cast<unsigned char>(name[offset + remaining - 1])] ==
+                                    static_cast<unsigned char>(pattern_[remaining - 1])) --remaining;
+                if (!remaining) return true;
+                step = mismatch_skip_;
+            }
             if (step > end - offset) return false;
             offset += step;
         }
@@ -1744,18 +1874,18 @@ inline int run(int argc, char** argv) {
     }
     const auto start = std::chrono::steady_clock::now();
     for (int repeat = 0; repeat < cfg.repeat; ++repeat) {
-        auto worker = [&](std::size_t index) {
+        auto worker = [&, repeat](std::size_t index) {
             invoke_guarded([&] { execute_case(tests[index], cfg, repeat); }, "internal case execution error");
         };
         const auto count = std::min(indices.size(), static_cast<std::size_t>(cfg.threads));
         if (count <= 1) { for (const auto index : indices) worker(index); }
         else {
             std::atomic<std::size_t> next{0};
-            auto consume = [&] {
+            auto consume = [&next, worker, order = indices.data(), size = indices.size()] {
                 for (;;) {
                     const auto position = next.fetch_add(1, std::memory_order_relaxed);
-                    if (position >= indices.size()) break;
-                    worker(indices[position]);
+                    if (position >= size) break;
+                    worker(order[position]);
                 }
             };
             std::vector<std::thread> workers;
