@@ -88,6 +88,31 @@ void sequence_properties(std::mt19937& rng) {
     other.pop_back();
     expect(!chtest::seq_equal_note(bytes, other, note) && note == "size mismatch at index 4096",
            "unequal sizes after an equal prefix");
+    for (std::size_t size = 0; size <= 65; ++size) {
+        std::vector<int> signed_items(size, 7);
+        std::vector<unsigned> unsigned_items(size, 7);
+        expect(chtest::seq_equal_note(signed_items, unsigned_items, note) && note.empty(),
+               "mixed integer sequences agree across group and tail sizes");
+        for (std::size_t i = 0; i < size; ++i) {
+            signed_items[i] = -1;
+            unsigned_items[i] = std::numeric_limits<unsigned>::max();
+            const auto expected = "mismatch at index " + std::to_string(i) + " ";
+            expect(!chtest::seq_equal_note(signed_items, unsigned_items, note) && note.find(expected) == 0 &&
+                   !chtest::seq_equal_note(unsigned_items, signed_items, note) && note.find(expected) == 0,
+                   "wrapped values differ in both directions at the exact position");
+            signed_items[i] = 7;
+            unsigned_items[i] = 7;
+        }
+        unsigned_items.push_back(7);
+        expect(!chtest::seq_equal_note(signed_items, unsigned_items, note) &&
+               note == "size mismatch at index " + std::to_string(size), "mixed sequence length after an equal prefix");
+    }
+    const std::array<short, 65> narrow{};
+    std::array<long long, 65> wide{};
+    expect(chtest::seq_equal_note(narrow, wide, note), "different integer widths compare by value");
+    wide[63] = std::numeric_limits<long long>::max();
+    expect(!chtest::seq_equal_note(wide, narrow, note) && note.find("mismatch at index 63 ") == 0,
+           "wide comparison preserves out-of-range values");
     const std::vector<bool> bits{false, true}, different{false, false};
     expect(!chtest::seq_equal_note(bits, different, note), "packed boolean sequences keep element comparisons");
     std::vector<signed char> signed_values(193, -1);
@@ -103,6 +128,18 @@ void sequence_properties(std::mt19937& rng) {
     expect(!chtest::contains_in(signed_values, 255u) && !chtest::contains_in(unsigned_values, -1) &&
            !chtest::contains_in(unsigned_values, 65536) && !chtest::contains_in(unsigned_values, 0),
            "mixed signedness lookup rejects missing and unrepresentable needles");
+    std::array<std::uint32_t, 49> words;
+    const std::int64_t target = 0x80000000LL;
+    for (std::size_t i = 0; i < words.size(); ++i)
+        words[i] = static_cast<std::uint32_t>(target) ^ (std::uint32_t{1} << (i % 32));
+    expect(!chtest::contains_in(words, target) && !chtest::contains_in(words, -1),
+           "a match requires all bits of a single representable word to agree");
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        const auto prior = words[i];
+        words[i] = static_cast<std::uint32_t>(target);
+        expect(chtest::contains_in(words, target), "32-bit membership checks every block and tail position");
+        words[i] = prior;
+    }
     for (int i = 1; i <= 1000; ++i) {
         const std::array<std::int64_t, 1> negative{{-i}};
         const std::array<std::uint64_t, 1> wrapped{{std::numeric_limits<std::uint64_t>::max() - static_cast<unsigned>(i - 1)}};
@@ -178,6 +215,7 @@ void vector_properties(std::mt19937& rng) {
 }
 void mock_properties(std::mt19937& rng) {
     chtest::MockFunction<int(int)> mock;
+    chtest::MockFunction<void()> no_args;
     std::vector<std::tuple<int>> history;
     std::size_t count = 0, limit = std::numeric_limits<std::size_t>::max();
     bool record = true;
@@ -187,6 +225,7 @@ void mock_properties(std::mt19937& rng) {
         case 0: case 1: case 2: case 3: {
             const int value = static_cast<int>(rng() % 100);
             expect(mock(value) == value * 2, "mock implementation return");
+            no_args();
             ++count;
             if (record && history.size() < limit) history.emplace_back(value);
             break;
@@ -194,20 +233,45 @@ void mock_properties(std::mt19937& rng) {
         case 4:
             limit = rng() % 32;
             mock.setHistoryLimit(limit);
+            no_args.setHistoryLimit(limit);
             if (history.size() > limit) history.resize(limit);
             break;
         case 5:
             record = rng() % 2 != 0;
             mock.setRecordCalls(record);
+            no_args.setRecordCalls(record);
             if (!record) history.clear();
             break;
-        case 6: mock.reset(rng() % 2 != 0); count = 0; history.clear(); break;
-        case 7: mock.reserveCalls(rng() % 64); break;
+        case 6: {
+            const bool release = rng() % 2 != 0;
+            mock.reset(release);
+            no_args.reset(release);
+            count = 0;
+            history.clear();
+            break;
         }
+        case 7: {
+            const auto capacity = rng() % 64;
+            mock.reserveCalls(capacity);
+            no_args.reserveCalls(capacity);
+            break;
+        }
+        }
+        expect(no_args.timesCalled() == count && no_args.getCalls().size() == history.size() &&
+               no_args.calledWith() == !history.empty(), "argument-free mock history/count state model");
         expect(mock.timesCalled() == count && mock.getCalls() == history, "mock history/count state model");
         const int needle = static_cast<int>(rng() % 100);
         expect(mock.calledWith(needle) == (std::find(history.begin(), history.end(), std::make_tuple(needle)) != history.end()), "mock historical lookup model");
     }
+    int callbacks = 0;
+    no_args.setImpl([&] {
+        ++callbacks;
+        no_args.setImpl({});
+    });
+    no_args();
+    no_args();
+    expect(callbacks == 1 && no_args.timesCalled() == count + 2,
+           "a void mock records calls before and after its callback clears the implementation");
 }
 }
 int main(int argc, char** argv) {

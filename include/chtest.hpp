@@ -156,69 +156,82 @@ template <typename T> struct is_direct_integer : std::bool_constant<
     std::is_same_v<T, long> || std::is_same_v<T, unsigned long> ||
     std::is_same_v<T, long long> || std::is_same_v<T, unsigned long long>> {};
 class ts_ostream_proxy {
-    // Appends formatted characters straight into the message buffer. Overriding
-    // xsputn stores a block with a single append instead of one overflow call per
-    // character, which also removes the repeated growth of an internal stream
-    // buffer and the final whole-message copy.
+    // One contiguous message for plain and formatted writes. Only its
+    // initialized prefix is exposed to the sink.
+    struct MessageBuffer {
+        char local[256];
+        std::unique_ptr<char[]> heap;
+        char* data = local;
+        std::size_t size = 0;
+        std::size_t capacity = sizeof(local);
+        void append_growing(std::string_view value) {
+            constexpr auto max = std::numeric_limits<std::size_t>::max();
+            if (value.size() > max - size) throw std::length_error("output message too large");
+            const auto needed = size + value.size();
+            // Round the first allocation up to leave space for short suffixes.
+            constexpr std::size_t alignment = 16;
+            auto next_capacity = needed <= max - alignment ? (needed / alignment + 1) * alignment : needed;
+            if (heap && capacity <= max / 2) next_capacity = std::max(next_capacity, capacity * 2);
+            // Both copies initialize exactly the bytes exposed to the sink.
+            std::unique_ptr<char[]> next(new char[next_capacity]);
+            std::memcpy(next.get(), data, size);
+            std::memcpy(next.get() + size, value.data(), value.size());
+            heap = std::move(next);
+            data = heap.get();
+            size = needed;
+            capacity = next_capacity;
+        }
+        void append(std::string_view value) {
+            if (value.empty()) return;
+            if (value.size() > capacity - size) {
+                append_growing(value);
+                return;
+            }
+            std::memcpy(data + size, value.data(), value.size());
+            size += value.size();
+        }
+        void push_back(char value) {
+            if (size == capacity) {
+                append_growing({&value, 1});
+                return;
+            }
+            data[size++] = value;
+        }
+    } message;
     struct appending_buffer : std::streambuf {
-        std::string* target = nullptr;
-        explicit appending_buffer(std::string* storage) : target(storage) {}
+        MessageBuffer& target;
+        explicit appending_buffer(MessageBuffer& storage) : target(storage) {}
     protected:
         int_type overflow(int_type ch) override {
             if (!traits_type::eq_int_type(ch, traits_type::eof()))
-                target->push_back(traits_type::to_char_type(ch));
+                target.push_back(traits_type::to_char_type(ch));
             return traits_type::not_eof(ch);
         }
         std::streamsize xsputn(const char* data, std::streamsize count) override {
-            target->append(data, static_cast<std::size_t>(count));
+            target.append({data, static_cast<std::size_t>(count)});
             return count;
         }
     };
-    char small_text[256];
-    std::size_t small_size = 0;
-    std::string text;
-    // Both the stream buffer and the stream are created in place on first use:
-    // constructing a streambuf copies the global locale, which text-only messages
-    // must not pay for. Both storages append to `text`, so text_view() is the
-    // complete message in every state.
-    alignas(appending_buffer) unsigned char buffer_storage[sizeof(appending_buffer)];
-    appending_buffer* buffer = nullptr;
-    alignas(std::ostream) unsigned char stream_storage[sizeof(std::ostream)];
-    std::ostream* stream_instance = nullptr;
-    std::string_view text_view() const {
-        return text.empty() ? std::string_view(small_text, small_size) : std::string_view(text);
-    }
-    void append_text(std::string_view value) {
-        if (value.empty()) return;
-        if (text.empty() && value.size() <= sizeof(small_text) - small_size) {
-            std::char_traits<char>::copy(small_text + small_size, value.data(), value.size());
-            small_size += value.size();
-        } else {
-            if (text.empty()) {
-                text.reserve(small_size + value.size());
-                text.append(small_text, small_size);
-                small_size = 0;
-            }
-            text.append(value.data(), value.size());
-        }
-    }
+    // Construct the stream only when an operand needs its locale or formatting
+    // state. Its streambuf appends to the same message as plain insertions.
+    struct FormattedState {
+        appending_buffer buffer;
+        std::ostream stream;
+        explicit FormattedState(MessageBuffer& storage) : buffer(storage), stream(&buffer) {}
+    };
+    std::optional<FormattedState> state;
     std::ostream& formatted() {
-        if (!stream_instance) {
-            // The pending inline prefix becomes the head of the stream's target.
-            if (small_size) { text.append(small_text, small_size); small_size = 0; }
-            buffer = ::new (static_cast<void*>(buffer_storage)) appending_buffer(&text);
-            stream_instance = ::new (static_cast<void*>(stream_storage)) std::ostream(buffer);
-        }
-        return *stream_instance;
+        if (!state) state.emplace(message);
+        return state->stream;
     }
     // A healthy stream with no pending width writes the operand bytes unchanged,
     // so the sentry/padding path can be skipped without changing output.
     bool plain_insertion() const {
-        return stream_instance && stream_instance->good() && stream_instance->width() == 0;
+        return !state || (state->stream.good() && state->stream.width() == 0);
     }
 public:
-    // Only the initialized prefix of small_text is ever read.
-    ts_ostream_proxy() noexcept(std::is_nothrow_default_constructible_v<std::string>) {}
+    // A user-provided constructor leaves the unused inline bytes uninitialized.
+    ts_ostream_proxy() noexcept {}
     // The in-place stream and the message buffer must not be duplicated or moved.
     ts_ostream_proxy(const ts_ostream_proxy&) = delete;
     ts_ostream_proxy& operator=(const ts_ostream_proxy&) = delete;
@@ -226,9 +239,8 @@ public:
     ts_ostream_proxy& operator=(ts_ostream_proxy&&) = delete;
     // Text-only messages need no locale, stream buffer, or final str() copy.
     ts_ostream_proxy& operator<<(std::string_view value) {
-        if (plain_insertion()) { text.append(value.data(), value.size()); return *this; }
-        if (stream_instance) *stream_instance << value;
-        else append_text(value);
+        if (plain_insertion()) message.append(value);
+        else state->stream << value;
         return *this;
     }
     ts_ostream_proxy& operator<<(const std::string& value) { return *this << std::string_view(value); }
@@ -238,11 +250,8 @@ public:
         return *this;
     }
     ts_ostream_proxy& operator<<(char value) {
-        if (plain_insertion()) { text.push_back(value); return *this; }
-        if (stream_instance) *stream_instance << value;
-        else if (text.empty() && small_size < sizeof(small_text)) small_text[small_size++] = value;
-        else if (!text.empty()) text.push_back(value);
-        else append_text(std::string_view(&value, 1));
+        if (plain_insertion()) message.push_back(value);
+        else state->stream << value;
         return *this;
     }
     // Direct decimal spelling of an integer keeps short numeric messages in the
@@ -250,17 +259,17 @@ public:
     // manipulator or another type set formatting state, so it takes over.
     template <typename T, std::enable_if_t<is_direct_integer<T>::value, int> = 0>
     ts_ostream_proxy& operator<<(T value) {
-        if (!stream_instance && direct_integer_spelling()) {
+        if (!state && direct_integer_spelling()) {
             constexpr std::size_t max_digits = std::numeric_limits<T>::digits10 + 2;
-            if (text.empty() && sizeof(small_text) - small_size >= max_digits) {
-                auto* first = small_text + small_size;
-                small_size += static_cast<std::size_t>(std::to_chars(first, first + max_digits, value).ptr - first);
+            if (message.capacity - message.size >= max_digits) {
+                auto* first = message.data + message.size;
+                message.size += static_cast<std::size_t>(std::to_chars(first, first + max_digits, value).ptr - first);
                 return *this;
             }
             char digits[max_digits];
             const auto spelled = std::to_chars(digits, digits + sizeof(digits), value);
             if (spelled.ec == std::errc{}) {
-                append_text(std::string_view(digits, static_cast<std::size_t>(spelled.ptr - digits)));
+                message.append(std::string_view(digits, static_cast<std::size_t>(spelled.ptr - digits)));
                 return *this;
             }
         }
@@ -272,15 +281,12 @@ public:
     ts_ostream_proxy& operator<<(std::ostream& (*manip)(std::ostream&)) { formatted() << manip; return *this; }
     ~ts_ostream_proxy() noexcept {
         try {
-            if (stream_instance) {
-                const bool healthy = static_cast<bool>(*stream_instance);
-                std::destroy_at(stream_instance);
-                stream_instance = nullptr;
-                std::destroy_at(buffer);
-                buffer = nullptr;
+            if (state) {
+                const bool healthy = static_cast<bool>(state->stream);
+                state.reset();
                 if (!healthy) output_failed().store(true, std::memory_order_relaxed);
             }
-            append_output(tls_case_out, text_view());
+            append_output(tls_case_out, {message.data, message.size});
         }
         catch (...) { output_failed().store(true, std::memory_order_relaxed); }
     }
@@ -601,7 +607,9 @@ inline bool discover_subcase(RouteState& rt, const char* name, const char* file,
         });
         if (duplicate) return false;
     } else if (std::any_of(subcases.begin(), subcases.end(), same_path)) return false;
-    auto path = rt.path;
+    std::vector<SubcaseId> path;
+    path.reserve(rt.path.size() + 1);
+    path.insert(path.end(), rt.path.begin(), rt.path.end());
     path.push_back({name, file, line});
     subcases.push_back({std::move(path)});
     if (indexed) index->insert(hash, subcases.size() - 1);
@@ -741,6 +749,10 @@ std::string to_string_any(const T& v) {
                     const auto end = std::to_chars(digits, digits + sizeof(digits), v).ptr;
                     return std::string(digits, end);
                 }
+            } else if constexpr (std::is_same_v<T, char> || std::is_same_v<T, signed char> || std::is_same_v<T, unsigned char>) {
+                return std::string(1, static_cast<char>(v));
+            } else if constexpr (std::is_same_v<T, bool>) {
+                if (std::locale() == std::locale::classic()) return v ? "1" : "0";
             } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>) {
                 return std::string(v);
             }
@@ -1007,7 +1019,9 @@ class MockFunction<Ret(Args...)> {
     static constexpr bool can_record = (std::is_copy_constructible_v<std::decay_t<Args>> && ...);
     bool record_calls = can_record;
     std::size_t history_limit = std::numeric_limits<std::size_t>::max();
-    std::vector<Call> calls;
+    // Every recorded argument-free invocation has the same empty tuple.
+    static constexpr bool empty_call = sizeof...(Args) == 0;
+    std::conditional_t<empty_call, std::size_t, std::vector<Call>> calls{};
 public:
     MockFunction() = default;
     explicit MockFunction(std::function<Ret(Args...)> f) { setImpl(std::move(f)); }
@@ -1020,10 +1034,15 @@ public:
         std::shared_ptr<Implementation> current;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if constexpr (can_record) {
+            if constexpr (empty_call) {
+                if (record_calls && calls < history_limit) ++calls;
+            } else if constexpr (can_record) {
                 if (record_calls && calls.size() < history_limit) calls.emplace_back(args...);
             }
             ++call_count;
+            if constexpr (std::is_void_v<Ret>) {
+                if (!impl) return; // Recording completed under the lock.
+            }
             current = impl;
         }
         if (current) {
@@ -1037,37 +1056,55 @@ public:
     }
     std::size_t timesCalled() const { std::lock_guard<std::mutex> lock(mtx); return call_count; }
     std::vector<Call> getCalls() const {
-        if constexpr (can_record) {
+        if constexpr (empty_call) {
+            std::size_t count;
+            { std::lock_guard<std::mutex> lock(mtx); count = calls; }
+            return std::vector<Call>(count);
+        } else if constexpr (can_record) {
             std::lock_guard<std::mutex> lock(mtx);
             return calls;
         } else return {}; // Move-only arguments always use count-only mode.
     }
     template <typename... Values> bool calledWith(const Values&... values) const {
-        const auto expected = std::tie(values...);
+        static_assert(sizeof...(Values) == sizeof...(Args), "calledWith requires one value per argument");
         std::lock_guard<std::mutex> lock(mtx);
-        return std::any_of(calls.begin(), calls.end(), [&](const Call& call) { return call == expected; });
+        if constexpr (empty_call) return calls != 0;
+        else {
+            const auto expected = std::tie(values...);
+            return std::any_of(calls.begin(), calls.end(), [&](const Call& call) { return call == expected; });
+        }
     }
     void reserveCalls(std::size_t count) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (record_calls) calls.reserve(std::min(count, history_limit));
+        if (!record_calls) return;
+        const auto reserved = std::min(count, history_limit);
+        if constexpr (empty_call) {
+            if (reserved > std::vector<Call>().max_size()) throw std::length_error("mock history too large");
+        } else calls.reserve(reserved);
     }
     void setHistoryLimit(std::size_t count) {
         std::lock_guard<std::mutex> lock(mtx);
         history_limit = count;
-        while (calls.size() > count) calls.pop_back();
-        if (calls.capacity() > count) calls.shrink_to_fit();
+        if constexpr (empty_call) calls = std::min(calls, count);
+        else {
+            while (calls.size() > count) calls.pop_back();
+            if (calls.capacity() > count) calls.shrink_to_fit();
+        }
     }
     void setRecordCalls(bool enabled) {
         if (enabled && !can_record) throw std::logic_error("Mock arguments are not copyable");
         std::lock_guard<std::mutex> lock(mtx);
         record_calls = enabled;
-        if (!enabled) std::vector<Call>().swap(calls);
+        if (!enabled) calls = decltype(calls){};
     }
     void reset(bool release_memory = false) {
         std::lock_guard<std::mutex> lock(mtx);
         call_count = 0;
-        calls.clear();
-        if (release_memory) std::vector<Call>().swap(calls);
+        if constexpr (empty_call) calls = 0;
+        else {
+            calls.clear();
+            if (release_memory) std::vector<Call>().swap(calls);
+        }
     }
 };
 #define CHECK_CALLED(M) CHECK((M).timesCalled() > 0)
@@ -1075,6 +1112,45 @@ public:
 #define CHECK_CALLED_WITH(M, ...) CHECK((M).calledWith(__VA_ARGS__))
 
 // ---------- Assertion recording ----------
+inline void write_output_text(std::string_view text) noexcept {
+    try { append_output(tls_case_out, text); }
+    catch (...) { output_failed().store(true, std::memory_order_relaxed); }
+}
+inline void write_long_output_line(std::string_view prefix, std::string_view body) {
+    std::string message;
+    try { message.reserve(prefix.size() + body.size() + 1); }
+    catch (...) {
+        ts_cout() << prefix << body << '\n';
+        return;
+    }
+    message.append(prefix);
+    message.append(body);
+    message.push_back('\n');
+    try { append_output(tls_case_out, message); }
+    catch (...) { output_failed().store(true, std::memory_order_relaxed); }
+}
+inline void write_output_line(std::string_view prefix, std::string_view body) {
+    char line[256];
+    if (prefix.size() < sizeof(line) && body.size() < sizeof(line) - prefix.size()) {
+        if (!prefix.empty()) std::memcpy(line, prefix.data(), prefix.size());
+        if (!body.empty()) std::memcpy(line + prefix.size(), body.data(), body.size());
+        const auto size = prefix.size() + body.size();
+        line[size] = '\n';
+        try { append_output(tls_case_out, {line, size + 1}); }
+        catch (...) { output_failed().store(true, std::memory_order_relaxed); }
+    } else {
+        write_long_output_line(prefix, body);
+    }
+}
+inline void write_assertion_line(std::string_view prefix, std::string_view body) {
+    write_output_line(prefix, body);
+}
+// Keep each literal length known when copying the prefix into the line buffer.
+template <std::size_t Plain, std::size_t Colored>
+inline void write_colored_line(const char (&plain)[Plain], const char (&colored)[Colored], std::string_view body) {
+    if (Color::instance().enabled) write_output_line({colored, Colored - 1}, body);
+    else write_output_line({plain, Plain - 1}, body);
+}
 inline void record_check(bool ok, const char* file, int line, std::string_view expr, std::string_view note, bool fatal, bool quiet) {
     agg().checks.fetch_add(1, std::memory_order_relaxed);
     if (!ok) {
@@ -1084,24 +1160,18 @@ inline void record_check(bool ok, const char* file, int line, std::string_view e
         }
         agg().failures.fetch_add(1, std::memory_order_relaxed);
         // atomic colored "FAIL" line
-        ts_cout() << (Color::instance().enabled ? Color::instance().red_code() : "")
-                 << "    FAIL: " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-                 << expr << "\n";
+        write_colored_line("    FAIL: ", "\033[31m    FAIL: \033[0m", expr);
         // atomic dimmed location line
         ts_cout() << (Color::instance().enabled ? Color::instance().dim_code() : "")
                  << "          at " << file << ":" << line << "\n"
                  << (Color::instance().enabled ? Color::instance().reset_code() : "");
         if (!note.empty()) {
-            ts_cout() << (Color::instance().enabled ? Color::instance().yellow_code() : "")
-                     << "          note: " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-                     << note << "\n";
+            write_colored_line("          note: ", "\033[33m          note: \033[0m", note);
         }
         if (fatal) throw AssertionFailure{};
     } else {
         if (!quiet) {
-            ts_cout() << (Color::instance().enabled ? Color::instance().green_code() : "")
-                     << "    OK  : " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-                     << expr << "\n";
+            write_colored_line("    OK  : ", "\033[32m    OK  : \033[0m", expr);
         }
     }
 }
@@ -1118,16 +1188,48 @@ template <typename F> bool invoke_guarded(F&& fn, const char* description) {
 }
 enum class FailureMode { Check, Require, ThreadRequire };
 template <typename Describe>
+inline void record_failed_assertion(const char* file, int line, std::string_view expression,
+                                    FailureMode mode, Describe&& describe, std::string_view note) {
+    const bool thread_abort = mode == FailureMode::ThreadRequire && tls_case_abort;
+    if (thread_abort) tls_case_abort->store(true, std::memory_order_relaxed);
+    const bool fatal = mode != FailureMode::Check && !thread_abort;
+    record_check(false, file, line, expression, note.empty() ? std::forward<Describe>(describe)() : std::string(note), fatal, current_quiet());
+}
+template <typename Describe>
 inline void record_assertion(bool ok, const char* file, int line, const char* expression,
                              FailureMode mode, Describe&& describe, std::string_view note = {}) {
-    const bool thread_abort = mode == FailureMode::ThreadRequire && tls_case_abort;
-    if (!ok && thread_abort) tls_case_abort->store(true, std::memory_order_relaxed);
-    const bool fatal = mode != FailureMode::Check && !thread_abort;
-    if (ok && current_quiet()) record_check(true, file, line, {}, {}, false, true);
-    else if (ok) record_check(true, file, line, expression, {}, false, false);
-    else record_check(false, file, line, expression, note.empty() ? std::forward<Describe>(describe)() : std::string(note), fatal, current_quiet());
+    if (!ok) record_failed_assertion(file, line, expression, mode, std::forward<Describe>(describe), note);
+    else if (current_quiet()) record_check(true, file, line, {}, {}, false, true);
+    else record_check(true, file, line, expression, {}, false, false);
+}
+// The expression and its plain success line share one literal.
+#define CH_TEST_SUCCESS_LINE(TEXT) "    OK  : " TEXT "\n"
+template <std::size_t N, typename Describe>
+inline void record_literal_assertion(bool ok, const char* file, int line, const char (&plain)[N],
+                                     FailureMode mode, Describe&& describe, std::string_view note = {}) {
+    constexpr auto prefix_size = sizeof(CH_TEST_SUCCESS_LINE("")) - 2; // exclude newline and NUL
+    static_assert(N >= prefix_size + 2, "missing assertion line suffix");
+    const std::string_view expression(plain + prefix_size, N - prefix_size - 2);
+    if (!ok) {
+        record_failed_assertion(file, line, expression, mode, std::forward<Describe>(describe), note);
+        return;
+    }
+    agg().checks.fetch_add(1, std::memory_order_relaxed);
+    if (current_quiet()) return;
+    if (Color::instance().enabled) write_output_line("\033[32m    OK  : \033[0m", expression);
+    else write_output_text({plain, N - 1});
 }
 template <typename A, typename B> std::string binary_note(const A& a, const B& b) {
+    if constexpr (is_direct_integer<A>::value && is_direct_integer<B>::value) {
+        if (std::locale() == std::locale::classic()) {
+            char buffer[4 + std::numeric_limits<A>::digits10 + 2 + 5 + std::numeric_limits<B>::digits10 + 2];
+            std::memcpy(buffer, "lhs=", 4);
+            auto* end = std::to_chars(buffer + 4, std::end(buffer), a).ptr;
+            std::memcpy(end, " rhs=", 5);
+            end = std::to_chars(end + 5, std::end(buffer), b).ptr;
+            return {buffer, end};
+        }
+    }
     return "lhs=" + to_string_any(a) + " rhs=" + to_string_any(b);
 }
 template <typename A, typename B, typename Compare>
@@ -1147,7 +1249,7 @@ inline bool compare_values(const A& a, const B& b, Compare compare) {
 }
 #define CH_TEST_BOOL(MODE, EXPR) do { if (::chtest::assertions_enabled()) { \
     const bool ch_test_ok = static_cast<bool>(EXPR); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, #EXPR, ::chtest::FailureMode::MODE, [] { return std::string{}; }); \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE(#EXPR), ::chtest::FailureMode::MODE, [] { return std::string{}; }); \
 } } while (false)
 #define CHECK(EXPR) CH_TEST_BOOL(Check, EXPR)
 #define REQUIRE(EXPR) CH_TEST_BOOL(Require, EXPR)
@@ -1155,7 +1257,7 @@ inline bool compare_values(const A& a, const B& b, Compare compare) {
 #define CH_TEST_BINARY_MODE(MODE, OP, L, R) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_l, const auto& ch_test_r) { \
     const bool ch_test_ok = ::chtest::compare_values(ch_test_l, ch_test_r, [](const auto& ch_test_a, const auto& ch_test_b) { return ch_test_a OP ch_test_b; }); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, #L " " #OP " " #R, ::chtest::FailureMode::MODE, \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE(#L " " #OP " " #R), ::chtest::FailureMode::MODE, \
         [&] { return ::chtest::binary_note(ch_test_l, ch_test_r); }); \
     }((L), (R)); \
 } } while (false)
@@ -1213,7 +1315,7 @@ inline bool approx_compare_rel_abs(const A& a, const B& b, long double relative,
 #define CH_TEST_NEAR_MODE(MODE, L, R, TOL) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_l, const auto& ch_test_r, long double ch_test_tol) { \
     const bool ch_test_ok = ::chtest::approx_near_abs(ch_test_l, ch_test_r, ch_test_tol); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, "NEAR(" #L ", " #R ")", ::chtest::FailureMode::MODE, \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE("NEAR(" #L ", " #R ")"), ::chtest::FailureMode::MODE, \
         [&] { return ::chtest::binary_note(ch_test_l, ch_test_r) + " tolerance=" + ::chtest::to_string_any(ch_test_tol); }); \
     }((L), (R), (TOL)); \
 } } while (false)
@@ -1223,7 +1325,7 @@ inline bool approx_compare_rel_abs(const A& a, const B& b, long double relative,
 #define CH_TEST_APPROX_MODE(MODE, L, R, REL, ABS) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_l, const auto& ch_test_r, long double ch_test_rel, long double ch_test_abs) { \
     const bool ch_test_ok = ::chtest::approx_compare_rel_abs(ch_test_l, ch_test_r, ch_test_rel, ch_test_abs); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, "APPROX(" #L ", " #R ")", ::chtest::FailureMode::MODE, \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE("APPROX(" #L ", " #R ")"), ::chtest::FailureMode::MODE, \
         [&] { return ::chtest::binary_note(ch_test_l, ch_test_r) + " relative=" + ::chtest::to_string_any(ch_test_rel) + " absolute=" + ::chtest::to_string_any(ch_test_abs); }); \
     }((L), (R), (REL), (ABS)); \
 } } while (false)
@@ -1249,9 +1351,21 @@ inline bool contains_mixed_integers(const Element* data, std::size_t size, E val
     constexpr std::size_t block = std::max<std::size_t>(1, 64 / sizeof(Element));
     std::size_t i = 0;
     for (; size - i >= block; i += block) {
-        bool found = false;
-        for (std::size_t j = 0; j < block; ++j) found |= data[i + j] == needle;
-        if (found) return true;
+        if constexpr (sizeof(Element) == sizeof(std::uint32_t)) {
+            // A zero XOR identifies an exact match. Reducing at element width
+            // avoids packing 32-bit comparison results into individual bytes.
+            const auto bits = static_cast<std::uint32_t>(needle);
+            auto min_xor = std::numeric_limits<std::uint32_t>::max();
+            for (std::size_t j = 0; j < block; ++j) {
+                const std::uint32_t diff = static_cast<std::uint32_t>(data[i + j]) ^ bits;
+                min_xor = std::min(min_xor, diff);
+            }
+            if (min_xor == 0) return true;
+        } else {
+            bool found = false;
+            for (std::size_t j = 0; j < block; ++j) found |= data[i + j] == needle;
+            if (found) return true;
+        }
     }
     return std::find(data + i, data + size, needle) != data + size;
 }
@@ -1287,8 +1401,24 @@ inline bool describe_sequence_mismatch(std::size_t index, const L& left, const R
     note = "mismatch at index " + std::to_string(index) + " " + binary_note(left, right);
     return false;
 }
-template <typename T>
-inline bool compare_integer_sequences(const T* left, std::size_t left_size, const T* right, std::size_t right_size,
+// Built-in integer comparisons have no side effects. Reduce a group of them
+// together so the compiler can compare lanes in parallel, then locate the
+// first differing element only in the group that failed.
+template <typename L, typename R>
+inline std::size_t equal_integer_prefix(const L* left, const R* right, std::size_t count) {
+    const auto equal = [&](std::size_t i) { return compare_values(left[i], right[i], std::equal_to<>{}); };
+    constexpr auto block = std::max<std::size_t>(1, 64 / std::max(sizeof(L), sizeof(R)));
+    std::size_t i = 0;
+    for (; count - i >= block; i += block) {
+        bool match = true;
+        for (std::size_t j = 0; j < block; ++j) match &= equal(i + j);
+        if (!match) break;
+    }
+    while (i < count && equal(i)) ++i;
+    return i;
+}
+template <typename L, typename R = L>
+inline bool compare_integer_sequences(const L* left, std::size_t left_size, const R* right, std::size_t right_size,
                                       std::string& note) {
     const auto common = std::min(left_size, right_size);
     const auto index = equal_integer_prefix(left, right, common);
@@ -1308,11 +1438,11 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
     auto right = std::begin(b), right_end = std::end(b);
     using Value = std::remove_reference_t<decltype(*left)>;
     if constexpr (contiguous_sequence<A> && contiguous_sequence<B> && byte_comparable_integer<Value>() &&
-                  std::is_same_v<Value, std::remove_reference_t<decltype(*right)>>) {
+                  byte_comparable_integer<std::remove_reference_t<decltype(*right)>>()) {
         const auto size = std::size(a);
         if (size <= 8 && size == std::size(b)) {
             for (std::size_t i = 0; i < size; ++i) {
-                if (std::data(a)[i] != std::data(b)[i])
+                if (!compare_values(std::data(a)[i], std::data(b)[i], std::equal_to<>{}))
                     return describe_sequence_mismatch(i, std::data(a)[i], std::data(b)[i], note);
             }
             return true;
@@ -1334,7 +1464,7 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
 #define CH_TEST_CONTAINS_MODE(MODE, C, E) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_c, const auto& ch_test_e) { \
     const bool ch_test_ok = ::chtest::contains_in(ch_test_c, ch_test_e); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, "CONTAINS(" #C ", " #E ")", ::chtest::FailureMode::MODE, \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE("CONTAINS(" #C ", " #E ")"), ::chtest::FailureMode::MODE, \
         [&] { return "needle=" + ::chtest::to_string_any(ch_test_e); }); \
     }((C), (E)); \
 } } while (false)
@@ -1344,7 +1474,7 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
 #define CH_TEST_SIZE_MODE(MODE, C, N) do { if (::chtest::assertions_enabled()) { \
     [&](const auto& ch_test_c, const auto& ch_test_n) { const auto ch_test_size = ::chtest::container_size(ch_test_c); \
     const bool ch_test_ok = ::chtest::compare_values(ch_test_size, ch_test_n, std::equal_to<>{}); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, "SIZE(" #C ", " #N ")", ::chtest::FailureMode::MODE, \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE("SIZE(" #C ", " #N ")"), ::chtest::FailureMode::MODE, \
         [&] { return ::chtest::binary_note(ch_test_size, ch_test_n); }); \
     }((C), (N)); \
 } } while (false)
@@ -1354,8 +1484,8 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
 #define CH_TEST_SEQ_MODE(MODE, A, B) do { if (::chtest::assertions_enabled()) { \
     [&](auto&& ch_test_a, auto&& ch_test_b) { std::string ch_test_note; \
     const bool ch_test_ok = ::chtest::seq_equal_note(ch_test_a, ch_test_b, ch_test_note); \
-    ::chtest::record_assertion(ch_test_ok, __FILE__, __LINE__, "SEQ_EQ(" #A ", " #B ")", ::chtest::FailureMode::MODE, \
-        [&] { return ch_test_note; }); \
+    ::chtest::record_literal_assertion(ch_test_ok, __FILE__, __LINE__, CH_TEST_SUCCESS_LINE("SEQ_EQ(" #A ", " #B ")"), ::chtest::FailureMode::MODE, \
+        [&] { return std::move(ch_test_note); }); \
     }((A), (B)); \
 } } while (false)
 #define CHECK_SEQ_EQ(A,B) CH_TEST_SEQ_MODE(Check, A, B)
@@ -1364,7 +1494,7 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
 #define CH_TEST_EXCEPTION(MODE, EXPECTED, EXPR) do { if (::chtest::assertions_enabled()) { \
     bool ch_test_threw = false; \
     try { (void)(EXPR); } catch (const ::chtest::AssertionFailure&) { throw; } catch (...) { ch_test_threw = true; } \
-    ::chtest::record_assertion(ch_test_threw == (EXPECTED), __FILE__, __LINE__, #MODE " exception(" #EXPR ")", \
+    ::chtest::record_literal_assertion(ch_test_threw == (EXPECTED), __FILE__, __LINE__, CH_TEST_SUCCESS_LINE(#MODE " exception(" #EXPR ")"), \
         ::chtest::FailureMode::MODE, [] { return std::string{}; }); \
 } } while (false)
 #define CHECK_THROWS(EXPR) CH_TEST_EXCEPTION(Check, true, EXPR)
@@ -1378,49 +1508,52 @@ template <typename A, typename B> inline bool seq_equal_note(const A& a, const B
 
 
 inline void print_case_start(const std::string& name, int rep_idx, int rep_total) {
-    // compose the optional run suffix into a single string so output stays atomic
-    std::string run_suffix;
-    if (rep_total > 1) run_suffix = "  (run " + std::to_string(rep_idx+1) + "/" + std::to_string(rep_total) + ")";
-    ts_cout() << (Color::instance().enabled ? Color::instance().blue_code() : "")
-             << "case: " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-             << name << run_suffix << "\n";
+    const std::string_view prefix = Color::instance().enabled ? "\033[34mcase: \033[0m" : "case: ";
+    if (rep_total <= 1) { write_output_line(prefix, name); return; }
+    char suffix[12 + 2 * (std::numeric_limits<int>::digits10 + 2)] = "  (run ";
+    auto* end = std::to_chars(suffix + 7, std::end(suffix), rep_idx + 1).ptr;
+    *end++ = '/';
+    end = std::to_chars(end, std::end(suffix), rep_total).ptr;
+    *end++ = ')';
+    ts_cout() << prefix << name << std::string_view(suffix, static_cast<std::size_t>(end - suffix)) << '\n';
 }
 inline void print_subcase_start(const std::string& name) {
-    ts_cout() << (Color::instance().enabled ? Color::instance().dim_code() : "")
-             << "  subcase: " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-             << name << "\n";
+    write_colored_line("  subcase: ", "\033[2m  subcase: \033[0m", name);
+}
+inline void print_timing_rows(const std::vector<std::pair<std::string, double>>& rows) {
+    for (const auto& row : rows) ts_cout() << "  " << row.first << " : " << row.second << " ms\n";
 }
 inline void print_summary(count_type cases, count_type subcases, count_type checks, count_type fails, double ms) {
-    ts_cout() << "\n";
-    ts_cout() << (Color::instance().enabled ? Color::instance().blue_code() : "")
-             << "[chtest] " << (Color::instance().enabled ? Color::instance().reset_code() : "")
-             << "cases=" << cases << " subcases=" << subcases
-             << " checks=" << checks << " failures=" << fails
-             << " time=" << std::fixed << std::setprecision(2) << ms << "ms"
-             << " skipped=" << agg().skipped.load()
-             << " failed_cases=" << agg().failed_cases.load()
-             << " retried_failures=" << agg().retried_failures.load()
-             << " timeouts=" << ::chtest::agg().timeouts.load()
-             << " retries=" << ::chtest::agg().retries.load() << "\n";
+    write_output_text("\n");
+    {
+        auto row = ts_cout();
+        row << (Color::instance().enabled ? "\033[34m[chtest] \033[0m" : "[chtest] ")
+            << "cases=" << cases << " subcases=" << subcases << " checks=" << checks
+            << " failures=" << fails << " time=" << std::fixed << std::setprecision(2) << ms << "ms";
+        struct Counter { std::string_view label; const std::atomic<count_type>& value; };
+        const auto& totals = agg();
+        const Counter counters[] = {
+            {" skipped=", totals.skipped}, {" failed_cases=", totals.failed_cases},
+            {" retried_failures=", totals.retried_failures}, {" timeouts=", totals.timeouts},
+            {" retries=", totals.retries}
+        };
+        for (const auto& counter : counters) row << counter.label << counter.value.load();
+        row << "\n";
+    }
     if (fails == 0) {
-        ts_cout() << (Color::instance().enabled ? Color::instance().green_code() : "") << "ALL PASSED\n" << (Color::instance().enabled ? Color::instance().reset_code() : "");
+        write_output_text(Color::instance().enabled ? "\033[32mALL PASSED\n\033[0m" : "ALL PASSED\n");
     } else {
-        ts_cout() << (Color::instance().enabled ? Color::instance().red_code() : "") << "SOME FAILED\n" << (Color::instance().enabled ? Color::instance().reset_code() : "");
+        write_output_text(Color::instance().enabled ? "\033[31mSOME FAILED\n\033[0m" : "SOME FAILED\n");
     }
 
-    if (!agg().case_times.empty()) ts_cout() << (Color::instance().enabled ? Color::instance().blue_code() : "") << "[case timings]\n" << (Color::instance().enabled ? Color::instance().reset_code() : "");
-    for(const auto& ct:agg().case_times.to_vector()){
-        ts_cout() << "  " << ct.first << " : " << ct.second << " ms\n";
-    }
+    if (!agg().case_times.empty()) write_output_text(Color::instance().enabled ? "\033[34m[case timings]\n\033[0m" : "[case timings]\n");
+    print_timing_rows(agg().case_times.to_vector());
 
-    if (!agg().subcase_times.empty()) ts_cout() << (Color::instance().enabled ? Color::instance().blue_code() : "") << "[subcase timings]\n" << (Color::instance().enabled ? Color::instance().reset_code() : "");
-    for(const auto& sct:agg().subcase_times.to_vector()){
-        ts_cout() << "  " << sct.first << " : " << sct.second << " ms\n";
-    }
+    if (!agg().subcase_times.empty()) write_output_text(Color::instance().enabled ? "\033[34m[subcase timings]\n\033[0m" : "[subcase timings]\n");
+    print_timing_rows(agg().subcase_times.to_vector());
     if (!agg().slow_case_info.empty()) {
-        ts_cout() << (Color::instance().enabled ? Color::instance().yellow_code() : "") << "[slow cases] (threshold set)\n" << (Color::instance().enabled ? Color::instance().reset_code() : "");
-        auto infos = agg().slow_case_info.to_vector();
-        for (auto &p : infos) ts_cout() << "  " << p.first << " : " << p.second << " ms\n";
+        write_output_text(Color::instance().enabled ? "\033[33m[slow cases] (threshold set)\n\033[0m" : "[slow cases] (threshold set)\n");
+        print_timing_rows(agg().slow_case_info.to_vector());
     }
 }
 
@@ -1464,6 +1597,15 @@ TEST_F_IMPL(FIXTURE, NAME, CH_TEST_UNIQUE_NAME(CH_TEST_CLASS), CH_TEST_UNIQUE_NA
     if (::chtest::ScopedSubcaseFlag ID{(NAME), __FILE__, __LINE__}; ID.active)
 #define SUBCASE(NAME) CH_TEST_SUBCASE_IMPL(NAME, CH_TEST_UNIQUE_NAME(ch_test_subcase_))
 
+// Append the complete suffix together so a long base name only grows once.
+inline std::string parameter_case_name(std::string name, std::size_t index) {
+    char suffix[8 + std::numeric_limits<std::size_t>::digits10 + 2] = " [param ";
+    auto* end = std::to_chars(suffix + 8, std::end(suffix) - 1, index).ptr;
+    *end++ = ']';
+    name.append(suffix, static_cast<std::size_t>(end - suffix));
+    return name;
+}
+
 // One immutable snapshot is shared by all parameter cases: O(N) storage.
 #define TEST_CASE_PARAM_IMPL(NAME, PARAMS, FN, REG) \
 template <typename T> static void FN(const T& param); \
@@ -1472,7 +1614,7 @@ static bool REG = [] { \
     using Elem = typename std::decay_t<decltype(PARAMS)>::value_type; \
     for (std::size_t i = 0; i < values->size(); ++i) { \
         ::chtest::registry().push_back({ \
-            std::string(NAME) + " [param " + std::to_string(i) + "]", \
+            ::chtest::parameter_case_name(std::string(NAME), i), \
             [values, i] { FN<Elem>((*values)[i]); }, {}, false, {}, 0, 0, nullptr \
         }); \
     } \
@@ -1505,13 +1647,20 @@ inline const char* help_text() {
         "  --no-tag               select only untagged tests\n"
         "  --help / -h            show help\n";
 }
+[[noreturn]] inline void throw_option_error(std::string_view reason, std::string_view option,
+                                          std::optional<std::string_view> value = {}) {
+    std::string text(reason);
+    text.append(option);
+    if (value) { text.append(": "); text.append(*value); }
+    throw std::invalid_argument(text);
+}
 inline Config parse_args(int argc, char** argv) {
     Config cfg;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option(argv[i]);
         auto next = [&]() -> std::string_view {
-            if (i + 1 >= argc || std::string_view(argv[i + 1]).substr(0, 2) == "--")
-                throw std::invalid_argument("missing value for " + std::string(option));
+            if (i + 1 >= argc || (argv[i + 1][0] == '-' && argv[i + 1][1] == '-'))
+                throw_option_error("missing value for ", option);
             return argv[++i];
         };
         auto number = [&](auto& destination, bool positive = false) {
@@ -1521,13 +1670,13 @@ inline Config parse_args(int argc, char** argv) {
             const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
                 parsed < 0 || (positive && parsed == 0))
-                throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(value));
+                throw_option_error("invalid value for ", option, value);
             destination = parsed;
         };
         auto tags = [&](std::vector<std::string>& destination, Config::TagMode mode) {
             const auto before = destination.size();
             while (i + 1 < argc && argv[i + 1][0] != '-') destination.emplace_back(argv[++i]);
-            if (before == destination.size()) throw std::invalid_argument("missing tags for " + std::string(option));
+            if (before == destination.size()) throw_option_error("missing tags for ", option);
             cfg.tag_mode = mode;
             cfg.tags.assign(destination.begin(), destination.end());
         };
@@ -1550,7 +1699,7 @@ inline Config parse_args(int argc, char** argv) {
         else if (option == "--tag-all") tags(cfg.all_tags, Config::TagMode::All);
         else if (option == "--not-tag") tags(cfg.excluded_tags, Config::TagMode::NotAny);
         else if (option == "--no-tag") { cfg.untagged_only = true; cfg.tag_mode = Config::TagMode::NoTag; }
-        else throw std::invalid_argument("unknown option: " + std::string(option));
+        else throw_option_error("unknown option: ", option);
     }
     return cfg;
 }
@@ -1677,8 +1826,8 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
         }
     } recycle{storage};
     // Restore the caller's aliases before testing whether storage is exclusive.
-    ContextRestore restore;
     auto& routing = route();
+    ContextRestore restore{CaseContext{std::move(routing)}};
     std::optional<case_output_collector> collector;
     if (!cfg.no_buffer) collector.emplace(std::shared_ptr<PerCaseBuffer>(storage, &storage->output), cfg.buffer_limit);
     auto* abort = &storage->abort;
@@ -1687,7 +1836,9 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
     tls_case_abort = abort;
     tls_case_fail_count_keep = std::shared_ptr<std::atomic<count_type>>(storage, failures);
     tls_case_fail_count = failures;
-    routing = RouteState{};
+    // The attempt initializes routing before setup. A predicate or a case
+    // banner can invoke user code earlier and must see a clean route too.
+    if (test.skip_if || !cfg.quiet) routing = RouteState{};
     if (test.skip_if) {
         bool skip = false;
         if (!invoke_guarded([&] { skip = test.skip_if(); }, "exception in skip predicate")) {
@@ -1697,7 +1848,7 @@ inline void execute_case(TestCase& test, const Config& cfg, int repeat_index) {
         }
         if (skip) {
             agg().skipped.fetch_add(1, std::memory_order_relaxed);
-            if (!cfg.quiet) ts_cout() << "skipping case at runtime: " << test.name << "\n";
+            if (!cfg.quiet) write_output_line("skipping case at runtime: ", test.name);
             return;
         }
     }
@@ -1814,26 +1965,71 @@ public:
         // Lowercase bytes map to themselves, so their entries stay valid in place.
         for (std::size_t i = 0; i < alphabet_size; ++i) skip_[i] = skip_[folded_[i]];
     }
-    bool matches(std::string_view name) const {
-        if (pattern_.empty()) return true;
-        if (name.size() < pattern_.size()) return false;
-        const auto last = pattern_.size() - 1;
-        const auto end = name.size() - pattern_.size();
+private:
+    template <bool RegistryScan, typename Pattern>
+    bool matches_pattern(std::string_view name, const Pattern& pattern) const {
+        if (pattern.empty()) return true;
+        if (name.size() < pattern.size()) return false;
+        const auto last = pattern.size() - 1;
+        const auto end = name.size() - pattern.size();
         for (std::size_t offset = 0; ;) {
             const auto tail = static_cast<unsigned char>(name[offset + last]);
             auto step = skip_[tail];
             if (step == 0) {
                 std::size_t remaining = last;
                 while (remaining && folded_[static_cast<unsigned char>(name[offset + remaining - 1])] ==
-                                    static_cast<unsigned char>(pattern_[remaining - 1])) --remaining;
+                                    static_cast<unsigned char>(pattern[remaining - 1])) --remaining;
                 if (!remaining) return true;
                 step = mismatch_skip_;
+            } else if constexpr (RegistryScan) {
+                // Registry names can share long runs of the same absent byte.
+                // Each such window has the same known skip distance.
+                if (step == pattern.size()) {
+                    do {
+                        if (step > end - offset) return false;
+                        offset += step;
+                    } while (static_cast<unsigned char>(name[offset + last]) == tail);
+                    continue;
+                }
             }
             if (step > end - offset) return false;
             offset += step;
         }
     }
+public:
+    bool matches(std::string_view name) const { return matches_pattern<false>(name, pattern_); }
+    template <typename Visit>
+    void for_each_match(const std::vector<TestCase>& tests, Visit visit) const {
+        // Decode the owning string's data and length once for the registry scan.
+        const std::string_view pattern(pattern_);
+        if (pattern.size() == 1) {
+            const auto accepts = [&](unsigned char ch) { return skip_[ch] == 0; };
+            for (std::size_t i = 0; i < tests.size(); ++i) {
+                const auto& name = tests[i].name;
+                if (std::any_of(name.begin(), name.end(), accepts)) visit(i);
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < tests.size(); ++i)
+            if (matches_pattern<true>(tests[i].name, pattern)) visit(i);
+    }
 };
+inline std::vector<std::size_t> select_case_indices(const std::vector<TestCase>& tests, const Config& cfg) {
+    std::vector<std::size_t> indices;
+    if (cfg.pattern.empty() && !cfg.untagged_only && cfg.any_tags.empty() &&
+        cfg.all_tags.empty() && cfg.excluded_tags.empty()) indices.reserve(tests.size());
+    const FoldedNameFilter name_filter(cfg.pattern);
+    name_filter.for_each_match(tests, [&](std::size_t i) {
+        const auto& test = tests[i];
+        const auto has_tag = [&](const std::string& tag) { return std::find(test.tags.begin(), test.tags.end(), tag) != test.tags.end(); };
+        if (cfg.untagged_only && !test.tags.empty()) return;
+        if (!cfg.any_tags.empty() && std::none_of(cfg.any_tags.begin(), cfg.any_tags.end(), has_tag)) return;
+        if (!std::all_of(cfg.all_tags.begin(), cfg.all_tags.end(), has_tag)) return;
+        if (std::any_of(cfg.excluded_tags.begin(), cfg.excluded_tags.end(), has_tag)) return;
+        indices.push_back(i);
+    });
+    return indices;
+}
 inline int run(int argc, char** argv) {
     // Global registry/configuration permit one run at a time; never deadlock a
     // nested invocation from a test or an output sink.
@@ -1845,31 +2041,43 @@ inline int run(int argc, char** argv) {
     Config cfg;
     try { cfg = parse_args(argc, argv); }
     catch (const std::exception& e) { ts_cout() << "[chtest] " << e.what() << "\nUse --help for options.\n"; return 2; }
-    if (cfg.help) { ts_cout() << help_text(); return output_failed() ? 1 : 0; }
+    if (cfg.help) { write_output_text(help_text()); return output_failed() ? 1 : 0; }
     Color::instance().set_enabled(!cfg.no_color);
     current_quiet() = cfg.quiet;
     auto& tests = registry();
-    std::vector<std::size_t> indices;
-    if (cfg.pattern.empty() && !cfg.untagged_only && cfg.any_tags.empty() &&
-        cfg.all_tags.empty() && cfg.excluded_tags.empty()) indices.reserve(tests.size());
-    const FoldedNameFilter name_filter(cfg.pattern);
-    for (std::size_t i = 0; i < tests.size(); ++i) {
-        const auto& test = tests[i];
-        if (!name_filter.matches(test.name)) continue;
-        const auto has_tag = [&](const std::string& tag) { return std::find(test.tags.begin(), test.tags.end(), tag) != test.tags.end(); };
-        if (cfg.untagged_only && !test.tags.empty()) continue;
-        if (!cfg.any_tags.empty() && std::none_of(cfg.any_tags.begin(), cfg.any_tags.end(), has_tag)) continue;
-        if (!std::all_of(cfg.all_tags.begin(), cfg.all_tags.end(), has_tag)) continue;
-        if (std::any_of(cfg.excluded_tags.begin(), cfg.excluded_tags.end(), has_tag)) continue;
-        indices.push_back(i);
-    }
+    auto indices = select_case_indices(tests, cfg);
     if (cfg.shuffle) { std::mt19937 rng(cfg.seed); std::shuffle(indices.begin(), indices.end(), rng); }
     const auto priority_order = [&](auto a, auto b) { return tests[a].priority > tests[b].priority; };
     if (!std::is_sorted(indices.begin(), indices.end(), priority_order))
         std::stable_sort(indices.begin(), indices.end(), priority_order);
     if (cfg.list_all || cfg.list_cases) {
-        ts_cout() << "[cases]\n";
-        for (const auto index : indices) ts_cout() << "  " << tests[index].name << "\n";
+        write_output_text("[cases]\n");
+        char local[256];
+        std::unique_ptr<char[]> long_line;
+        std::size_t capacity = 0;
+        for (const auto index : indices) {
+            const auto& name = tests[index].name;
+            const auto size = name.size() + 3; // two spaces and a newline
+            char* line = local;
+            if (name.size() > sizeof(local) - 3) {
+                // Stream an oversized name without retaining it for later rows.
+                if (name.size() >= direct_message_threshold - 3) {
+                    write_long_output_line("  ", name);
+                    continue;
+                }
+                if (capacity < size) {
+                    const auto next = std::max(size, std::min(direct_message_threshold, capacity * 2));
+                    try { long_line.reset(new char[next]); }
+                    catch (...) { write_long_output_line("  ", name); continue; }
+                    capacity = next;
+                }
+                line = long_line.get();
+            }
+            std::memcpy(line, "  ", 2);
+            std::memcpy(line + 2, name.data(), name.size());
+            line[size - 1] = '\n';
+            write_output_text({line, size});
+        }
         return output_failed() ? 1 : 0;
     }
     const auto start = std::chrono::steady_clock::now();

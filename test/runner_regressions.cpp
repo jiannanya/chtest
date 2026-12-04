@@ -57,6 +57,9 @@ void verify_runner() {
     expect(CopyTracked::copies == 128, "parameters must be copied once, not once per test");
     auto fixture = std::move(registrations.back());
     registrations.pop_back();
+    for (std::size_t i = 0; i < registrations.size(); ++i)
+        expect(registrations[i].name == "copy tracked parameter [param " + std::to_string(i) + "]",
+               "parameter names retain their decimal index");
     reset();
     chtest::registry() = std::move(registrations);
     expect(run() == 0 && chtest::agg().cases == 128 && chtest::agg().checks == 128, "all parameter callbacks stay valid");
@@ -192,6 +195,12 @@ void verify_runner() {
     expect(run({"--threads", "0"}) == 2 && run({"--repeat", "0"}) == 2 && run({"--buffer-limit", "0"}) == 2,
            "positive counts cannot be zero");
     expect(run({"--unknown"}) == 2 && run({"--tag"}) == 2 && run({"--test"}) == 2, "invalid CLI returns usage error");
+    expect(run({"--repeat", ""}) == 2 && output == "[chtest] invalid value for --repeat: \nUse --help for options.\n",
+           "an explicitly empty numeric value retains its diagnostic");
+    expect(run({"--test", "--quiet"}) == 2 && output == "[chtest] missing value for --test\nUse --help for options.\n",
+           "an option token cannot supply the value of another option");
+    expect(run({"--test", "-"}) == 0 && chtest::agg().cases == 0,
+           "a single hyphen remains a valid case-name filter");
 
     reset();
     std::vector<int> order;
@@ -272,6 +281,26 @@ void verify_runner() {
     expect(output.size() == 4 * 100 * 48, "concurrent text chunks are not lost");
     for (char marker = 'a'; marker <= 'd'; ++marker)
         expect(std::count(output.begin(), output.end(), marker) == 4700, "concurrent text chunks preserve each producer");
+    reset();
+    {
+        chtest::ContextRestore restore;
+        auto& outer = chtest::route();
+        outer.mode = chtest::SubcaseMode::Active;
+        outer.in_subcase = true;
+        outer.path.push_back({"outer path", __FILE__, __LINE__});
+        const auto saved_path = outer.path;
+        bool clean_predicate = false, clean_body = false;
+        add("predicate route", [] {}, 0, 0, {}, [&] {
+            clean_predicate = outer.mode == chtest::SubcaseMode::Normal && outer.path.empty();
+            return true;
+        });
+        add("quiet case route", [&] {
+            clean_body = outer.mode == chtest::SubcaseMode::Discovery && outer.path.empty();
+        });
+        expect(run() == 0 && clean_predicate && clean_body, "predicates and quiet cases start with a clean route");
+        expect(outer.mode == chtest::SubcaseMode::Active && outer.in_subcase && outer.path == saved_path,
+               "running cases restores the caller's populated route");
+    }
     reset();
     add("nested run", [] { char name[] = "nested"; char* argv[] = {name}; CHECK_EQ(chtest::run(1, argv), 2); });
     expect(run() == 0, "nested runner invocation is rejected without deadlock or counter reset");

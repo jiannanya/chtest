@@ -23,6 +23,18 @@ void filter_properties() {
         for (const auto* pattern : {"", "A", "aaaab", "needle", "ABABAC", "much longer than the name"})
             expect(chtest::FoldedNameFilter(pattern).matches(name) == oracle(name, pattern), "overlapping search windows");
     }
+    std::vector<chtest::TestCase> cases;
+    const std::string repeated(129, 'q');
+    for (auto name : {repeated, repeated + "nEeDle", std::string("a\0b", 3), std::string(1, static_cast<char>(255))})
+        cases.push_back({std::move(name), {}, {}, false, {}, 0, 0, nullptr});
+    for (const auto& pattern : {std::string{}, std::string("N"), std::string("needle"), std::string("qqQ"),
+                                std::string(1, '\0'), std::string(1, static_cast<char>(255))}) {
+        std::vector<std::size_t> actual, expected;
+        chtest::FoldedNameFilter(pattern).for_each_match(cases, [&](std::size_t i) { actual.push_back(i); });
+        for (std::size_t i = 0; i < cases.size(); ++i)
+            if (oracle(cases[i].name, pattern)) expected.push_back(i);
+        expect(actual == expected, "registry scan preserves byte folding, final windows and registration order");
+    }
     reset();
     int selected = 0;
     add("prefix NEEDLE suffix", [&] { ++selected; CHECK(true); });

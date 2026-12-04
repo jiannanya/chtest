@@ -120,6 +120,13 @@ void fast_paths() {
     chtest::clear_output_sink();
 }
 void mock_memory() {
+    chtest::MockFunction<void()> no_args;
+    {
+        allocation_probe::Scope scope;
+        for (int i = 0; i < 10000; ++i) no_args();
+    }
+    expect(allocation_probe::allocations == 0 && no_args.getCalls().size() == 10000,
+           "argument-free calls retain complete history without allocating during recording");
     chtest::MockFunction<void(int)> mock;
     mock.setRecordCalls(false);
     {
@@ -185,6 +192,26 @@ void formatted_snapshot() {
 #if (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L) || __cplusplus >= 202002L
     expect(allocation_probe::large_allocations == 0, "C++20 formatted output uses the stream view without a payload copy");
 #endif
+    chtest::clear_output_sink();
+}
+void formatted_payload_allocations() {
+    std::size_t received = 0;
+    chtest::set_output_sink([&](std::string_view text) { received += text.size(); });
+    const std::string prefix(240, 'p'), large(8192, 'x');
+    {
+        auto message = chtest::ts_cout();
+        message << std::hex;
+        allocation_probe::Scope scope(240);
+        message << prefix << "end";
+    }
+    expect(received == 243 && allocation_probe::large_allocations == 0,
+           "formatted text that fits inline needs no payload allocation");
+    {
+        allocation_probe::Scope scope(8192);
+        chtest::ts_cout() << 123 << ':' << large << '\n';
+    }
+    expect(received == 243 + 8197 && allocation_probe::large_allocations == 1 && allocation_probe::live == 0,
+           "an integer prefix, a large payload and a newline use one temporary payload allocation");
     chtest::clear_output_sink();
 }
 void replay_storage() {
@@ -272,6 +299,40 @@ void sparse_filters() {
     }
     expect(allocation_probe::peak < 8192, "empty selection does not allocate a registry-sized index");
 }
+void listing_storage() {
+    verification::reset();
+    // Alternate inline and spilled names so a shorter line follows each large one.
+    std::string expected = "[cases]\n";
+    for (int i = 0; i < 64; ++i) {
+        std::string name(i % 2 ? 16 : 2048, static_cast<char>('a' + i % 26));
+        name[name.size() / 2] = '\0';
+        expected += "  " + name + '\n';
+        verification::add(std::move(name), [] {});
+    }
+    const std::size_t outlier_size = 1024 * 1024;
+    std::string outlier(outlier_size, 'x');
+    expected += "  " + outlier + "\n  last\n";
+    verification::add(std::move(outlier), [] {});
+    verification::add("last", [] {});
+    std::size_t offset = 0, callbacks = 0;
+    bool matches = true;
+    chtest::set_output_sink([&](std::string_view line) {
+        matches = matches && std::string_view(expected).substr(offset, line.size()) == line;
+        offset += line.size();
+        ++callbacks;
+        if (line == "  last\n") matches = matches && allocation_probe::live.load() < outlier_size;
+    });
+    int result;
+    {
+        allocation_probe::Scope scope(2048);
+        result = verification::run({"--cases"});
+    }
+    expect(result == 0 && matches && offset == expected.size() && callbacks == 67,
+           "listing keeps each complete name in a separate callback, including embedded NULs");
+    expect(allocation_probe::large_allocations == 2 && allocation_probe::live == 0,
+           "listing reuses medium rows and releases the oversized row immediately");
+    verification::reset();
+}
 void case_buffer_reuse() {
     verification::reset();
     const std::string message(128, 'x');
@@ -296,11 +357,13 @@ int main() {
         fast_paths();
         buffer_reuse();
         formatted_snapshot();
+        formatted_payload_allocations();
         replay_storage();
         mock_memory();
         repeated_runs();
         storage_reuse();
         sparse_filters();
+        listing_storage();
         case_buffer_reuse();
     });
 }

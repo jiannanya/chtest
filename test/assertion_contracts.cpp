@@ -63,11 +63,30 @@ struct GroupDigits : std::numpunct<char> {
     char do_thousands_sep() const override { return '_'; }
     std::string do_grouping() const override { return "\3"; }
 };
+struct BooleanWords : std::num_put<char> {
+    iter_type do_put(iter_type out, std::ios_base&, char_type, bool value) const override {
+        *out++ = value ? 'T' : 'F';
+        return out;
+    }
+};
 void diagnostic_contracts() {
+    const auto old_locale = std::locale::global(std::locale(std::locale::classic(), new BooleanWords));
+    const auto boolean_pair = chtest::binary_note(false, true);
+    std::locale::global(old_locale);
+    expect(boolean_pair == "lhs=F rhs=T", "boolean diagnostics use custom num_put");
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto byte = static_cast<unsigned char>(i);
+        std::ostringstream expected;
+        expected << byte << static_cast<signed char>(byte) << static_cast<char>(byte);
+        expect(chtest::to_string_any(byte) + chtest::to_string_any(static_cast<signed char>(byte)) +
+               chtest::to_string_any(static_cast<char>(byte)) == expected.str(), "byte diagnostics preserve character spelling");
+    }
     {
         const auto saved = std::locale::global(std::locale(std::locale::classic(), new GroupDigits));
         const auto formatted = chtest::to_string_any(-12345);
+        const auto pair = chtest::binary_note(-12345, 98765u);
         std::locale::global(saved);
+        expect(pair == "lhs=-12_345 rhs=98_765", "binary diagnostics honor the active numeric facet");
         expect(formatted == "-12_345", "numeric assertion diagnostics use the active locale");
     }
     for (int mode = 0; mode < 3; ++mode) {

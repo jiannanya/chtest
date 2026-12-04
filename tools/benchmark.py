@@ -34,8 +34,10 @@ def pin_cpu(cpu):
         raise ValueError("CPU affinity is not supported on this platform")
 
 
-MODES = ("unfiltered", "assertions", "sequences", "contains", "diagnostics", "params", "scheduler", "scheduler-serial",
-         "timed", "filter", "output-cases", "output", "output-small-buffer", "output-formatted", "subcases")
+MODES = ("unfiltered", "assertions", "sequences", "mixed-sequences", "verbose", "verbose-color", "contains", "integer-contains",
+         "diagnostics", "byte-diagnostics", "empty-mock", "nested", "list", "list-long", "case-headers", "params",
+         "scheduler", "scheduler-serial", "timed", "filter", "output-cases", "output", "output-small-buffer",
+         "output-formatted", "output-manipulators", "subcases")
 
 
 def measure(executable, mode, repetitions=1):
@@ -46,15 +48,23 @@ def measure(executable, mode, repetitions=1):
     for field in result.stdout.strip().split():
         key, value = field.split("=", 1)
         values[key] = value if key == "mode" else float(value)
-    expected_checks = {"unfiltered": 4096, "assertions": 200000, "sequences": 256, "contains": 256, "diagnostics": 512,
+    expected_checks = {"unfiltered": 4096, "assertions": 200000, "sequences": 256, "mixed-sequences": 256,
+                       "verbose": 200000, "verbose-color": 200000, "contains": 256, "integer-contains": 256, "diagnostics": 512,
+                       "byte-diagnostics": 512, "empty-mock": 2, "nested": 64, "case-headers": 4096, "list": 0, "list-long": 0,
                        "params": 512, "scheduler": 4096, "scheduler-serial": 4096, "timed": 4096, "filter": 1, "output-cases": 4096, "output": 0,
-                       "output-small-buffer": 0, "output-formatted": 0, "subcases": 512}
+                       "output-small-buffer": 0, "output-formatted": 0, "output-manipulators": 0, "subcases": 512}
     if values.get("mode") != mode or values.get("checks") != expected_checks[mode] * repetitions:
         raise RuntimeError(f"{executable}: unexpected workload for {mode}: {values}")
+    if mode in ("list", "list-long"):
+        names = 511 * 4096 if mode == "list-long" else sum(len(f"scheduled {i}") for i in range(4096))
+        if values.get("output_bytes") != (len("[cases]\n") + 3 * 4096 + names) * repetitions:
+            raise RuntimeError(f"{executable}: incomplete listing")
     if mode == "scheduler" and not 1 <= values.get("peak_cases", 0) <= 4:
         raise RuntimeError(f"{executable}: case-worker limit violated: {values}")
-    output_bytes = {"output": 12800000, "output-small-buffer": 12800000, "output-formatted": 81978890,
-                    "output-cases": 8388608}
+    output_bytes = {"verbose": 200000 * len("    OK  : i == i\n"),
+                    "verbose-color": 200000 * len("\033[32m    OK  : \033[0mi == i\n"),
+                    "output": 12800000, "output-small-buffer": 12800000, "output-cases": 8388608,
+                    "output-formatted": 81978890, "output-manipulators": (8 + 1 + 8192 + 1) * 10000}
     if mode in output_bytes and values.get("output_bytes", 0) < output_bytes[mode] * repetitions:
         raise RuntimeError(f"{executable}: output workload was not fully emitted")
     return values
